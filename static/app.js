@@ -28,10 +28,14 @@
     candidates: [],
     chosenId: null,
     preview: false,
+    previewRev: null,       // 当前预览所基于的盘面修订号（/api/solve 返回的 rev）
     solving: false,
-    confirming: false
+    confirming: false,
+    syncing: false          // 后台同步 /api/state 是否在途
   };
   var paintSession = null;
+  var syncTimer = null;
+  var bc = null;             // 同浏览器其他标签页的即时变更通道（不支持时退回轮询）
 
   // ---------------------------------------------------------------- utilities
   function $(id) { return document.getElementById(id); }
@@ -53,16 +57,116 @@
     clearTimeout(toast._timer);
     toast._timer = setTimeout(function () { t.className = 'toast'; }, 3600);
   }
-  function showAlert(kind, msg, conflicts) {
+  function showAlert(kind, msg, conflicts, actionsHtml) {
     var box = $('alertBox');
     var html = '<div class="alert ' + kind + '"><div>' + esc(msg) + '</div>';
     if (conflicts && conflicts.length) {
       html += '<ul>' + conflicts.map(function (c) { return '<li>' + esc(c) + '</li>'; }).join('') + '</ul>';
     }
+    if (actionsHtml) {
+      html += '<div class="alert-actions">' + actionsHtml + '</div>';
+    }
     html += '</div>';
     box.innerHTML = html;
   }
   function clearAlert() { $('alertBox').innerHTML = ''; }
+
+  var ACTION_RECOMPUTE =
+    '<button type="button" class="btn btn-sm btn-primary" data-act="recompute-selection">🔄 按当前盘面重新求解所选边</button>';
+  var ACTION_CLEAR_SEL =
+    '<button type="button" class="btn btn-sm btn-ghost" data-act="clear-selection-alert">清除所选边</button>';
+
+  function renderRevBadge() {
+    var el = $('revStatus');
+    if (!el || !state) return;
+    var rev = (state.rev == null ? 0 : state.rev);
+    el.textContent = '盘面版本 r' + rev;
+    el.title = 'SQLite 盘面修订号：每次确认写入 / 录入保存 / 重置后单调递增；' +
+      '两个标签页据此发现盘面变化并退回旧预览。';
+    el.className = 'db-status ok';
+  }
+
+  // 本页自己的写操作成功后，通知其他标签页立即同步（失败无妨，轮询兜底）。
+  function announceChange(nextState) {
+    if (bc && nextState && nextState.rev != null) {
+      try { bc.postMessage({ type: 'state-changed', rev: nextState.rev, at: Date.now() }); }
+      catch (e) { /* 通道关闭等情况忽略 */ }
+    }
+  }
+
+  // 其他标签页（或本页焦点/定时）发现 rev 前进：用最新盘面替换本地状态，
+  // 并把本页旧预览整体退回；已选边保留，供用户一键按新盘面重算。
+  function handleExternalChange(oldRev, newRev) {
+    var keptEdges = U.selection.slice();
+    var hadPreview = U.preview || U.candidates.length > 0;
+    U.candidates = [];
+    U.chosenId = null;
+    U.preview = false;
+    U.previewRev = null;
+    if (U.solving) U.solving = false;
+    $('solveStatus').textContent = '';
+    renderBoard();
+    renderCandidates();
+    renderSelection();
+    renderGroupsSeams();
+    loadLogs();
+    if (keptEdges.length === 2) {
+      showAlert('warn',
+        '盘面已在另一个标签页（或另一页操作）中更新：版本 r' + oldRev + ' → r' + newRev + '。' +
+        (hadPreview ? '本页的旧预览已退回，棋盘已切换为当前 SQLite 盘面。' : '棋盘已刷新为当前 SQLite 盘面。') +
+        '所选的两条边已保留，可按新盘面重新求解；若他页接的是别处，原摆法通常仍可在重算后照原样确认。',
+        null, ACTION_RECOMPUTE + ACTION_CLEAR_SEL);
+      toast('盘面已被其他标签页更新，旧预览已退回', true);
+    } else if (hadPreview) {
+      showAlert('warn', '盘面已在其他标签页更新（版本 r' + oldRev + ' → r' + newRev +
+        '），旧预览已退回，当前显示的是 SQLite 最新盘面。');
+      toast('盘面已更新，旧预览已退回', true);
+    } else {
+      showAlert('warn', '盘面已在其他标签页更新（版本 r' + oldRev + ' → r' + newRev + '），已刷新为当前盘面。');
+    }
+  }
+
+  async function syncState() {
+    if (U.syncing) return;
+    U.syncing = true;
+    try {
+      var res = await api('/api/state');
+      var next = res.state;
+      var prevRev = state ? state.rev : null;
+      var changed = prevRev != null && next.rev !== prevRev;
+      state = next;
+      renderRevBadge();
+      renderGroupsSeams();
+      if (changed && U.mode !== 'setup') {
+        handleExternalChange(prevRev, next.rev);
+      }
+    } catch (e) {
+      /* 后台同步失败不打断操作；下次轮询/聚焦再试 */
+    } finally {
+      U.syncing = false;
+    }
+  }
+
+  function initCrossTabSync() {
+    try {
+      if (typeof window.BroadcastChannel === 'function') {
+        bc = new window.BroadcastChannel('mosaic-tray-sync-v1');
+        bc.onmessage = function (ev) {
+          var d = ev && ev.data;
+          if (d && d.type === 'state-changed') syncState();
+        };
+      }
+    } catch (e) { bc = null; }
+    syncTimer = setInterval(function () {
+      if (document.hidden) return;
+      syncState();
+    }, 4000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) syncState();
+    });
+    window.addEventListener('focus', function () { syncState(); });
+    window.addEventListener('pageshow', function () { syncState(); });
+  }
 
   async function api(path, opts) {
     opts = opts || {};
@@ -85,6 +189,7 @@
   async function loadState() {
     var res = await api('/api/state');
     state = res.state;
+    renderRevBadge();
   }
   async function loadLogs() {
     try {
@@ -564,7 +669,9 @@
       var res = await api('/api/setup', { method: 'PUT', body: JSON.stringify(payload) });
       state = res.state;
       U.mode = 'trial'; U.setup = null;
-      U.selection = []; U.candidates = []; U.chosenId = null; U.preview = false;
+      U.selection = []; U.candidates = []; U.chosenId = null; U.preview = false; U.previewRev = null;
+      renderRevBadge();
+      announceChange(res.state);
       showAlert('success', res.message || '录入已保存');
       toast('录入已写入 SQLite');
       renderAll(); loadLogs();
@@ -640,6 +747,7 @@
 
   async function doSolve(edges) {
     U.solving = true;
+    U.previewRev = null;
     $('solveStatus').textContent = '正在枚举两组刚性摆法并核对冲突…';
     updateConfirmButton();
     try {
@@ -647,12 +755,14 @@
       U.candidates = res.candidates;
       U.chosenId = res.recommended_id;
       U.preview = true;
+      // 记录预览所基于的盘面版本；确认时回传，服务端据此判断预览后盘面是否被他页改动。
+      U.previewRev = (res.rev != null ? res.rev : (state ? state.rev : null));
       clearAlert();
       renderBoard(); renderCandidates(); renderSelection();
       $('solveStatus').textContent = '共 ' + res.total_valid + ' 种合法摆法，已默认选中推荐方案';
       toast('找到 ' + res.total_valid + ' 种合法摆法');
     } catch (err) {
-      U.candidates = []; U.chosenId = null; U.preview = false;
+      U.candidates = []; U.chosenId = null; U.preview = false; U.previewRev = null;
       showAlert('error', '求解失败：' + err.message, err.conflicts);
       renderBoard(); renderCandidates();
       $('solveStatus').textContent = '';
@@ -677,25 +787,41 @@
   async function onConfirm() {
     var c = currentCandidate();
     if (!c || !U.preview) return;
+    var sentBaseRev = U.previewRev;
     U.confirming = true;
-    $('solveStatus').textContent = '正在按最新摆位、接缝与固定状态核对预览…';
+    $('solveStatus').textContent = '正在按写入前最新盘面重新核对预览…';
     updateConfirmButton();
     try {
       var res = await api('/api/confirm', {
         method: 'POST',
-        body: JSON.stringify({ edges: c.edges, moves: c.moves })
+        body: JSON.stringify({ edges: c.edges, moves: c.moves, base_rev: U.previewRev })
       });
       state = res.state;
-      U.selection = []; U.candidates = []; U.chosenId = null; U.preview = false;
-      showAlert('success', res.message + (res.seam ? '（新接缝 #' + res.seam.id + '）' : ''));
+      U.selection = []; U.candidates = []; U.chosenId = null; U.preview = false; U.previewRev = null;
+      renderRevBadge();
+      announceChange(res.state);
+      var msg = res.message + (res.seam ? '（新接缝 #' + res.seam.id + '）' : '');
+      if (res.board_changed) {
+        msg += ' 预览基于盘面 r' + res.base_rev + '，确认前盘面已被其他标签页更新到 r' + res.rev +
+          '（他页先接了别处）；该摆法与最新盘面仍兼容，已照原样写入。';
+      }
+      showAlert('success', msg);
       toast('已照摆写入 SQLite：新摆位 + 新接缝');
       renderAll();
       await loadLogs();
     } catch (err) {
-      if (err.data && err.data.state) state = err.data.state;  // 服务器保留现状并回传
-      U.selection = []; U.candidates = []; U.chosenId = null; U.preview = false;
-      showAlert('error', '确认未通过，数据库保留现状：' + err.message, err.conflicts);
-      toast('冲突，未写入', true);
+      // 服务端在写锁事务内按“写入前盘面”复核失败：回传的 state 即当前盘面，
+      // 已入库的摆位/接缝原样保留。
+      if (err.data && err.data.state) state = err.data.state;
+      var serverRev = err.data ? err.data.rev : null;
+      var staleNote = (sentBaseRev != null && serverRev != null && serverRev !== sentBaseRev)
+        ? '（本预览基于旧盘面 r' + sentBaseRev + '，当前盘面已是 r' + serverRev + '）' : '';
+      U.candidates = []; U.chosenId = null; U.preview = false; U.previewRev = null;
+      // 保留 U.selection：冲突说明与当前盘面之外，允许用户直接按新盘面重算所选边。
+      renderRevBadge();
+      showAlert('error', '确认未通过，数据库保留现状：' + err.message + staleNote,
+        err.conflicts, U.selection.length === 2 ? ACTION_RECOMPUTE + ACTION_CLEAR_SEL : ACTION_CLEAR_SEL);
+      toast('冲突，未写入，已显示当前盘面', true);
       renderAll();
       await loadLogs();
     } finally {
@@ -711,7 +837,9 @@
       var res = await api('/api/reset', { method: 'POST' });
       state = res.state;
       U.mode = 'trial'; U.setup = null;
-      U.selection = []; U.candidates = []; U.chosenId = null; U.preview = false;
+      U.selection = []; U.candidates = []; U.chosenId = null; U.preview = false; U.previewRev = null;
+      renderRevBadge();
+      announceChange(res.state);
       clearAlert();
       renderAll();
       await loadLogs();
@@ -743,6 +871,21 @@
     $('routeFixed').addEventListener('click', function () { runRoute('fixed'); });
     $('routeCenter').addEventListener('click', function () { runRoute('center'); });
     $('btnRefreshLogs').addEventListener('click', loadLogs);
+
+    // 冲突 / 盘面变更提示条上的动作按钮（重算保留边、清除选边）
+    $('alertBox').addEventListener('click', function (e) {
+      var btn = e.target.closest ? e.target.closest('[data-act]') : null;
+      if (!btn) return;
+      var act = btn.getAttribute('data-act');
+      if (act === 'recompute-selection') {
+        if (U.selection.length === 2 && !U.solving) doSolve(U.selection.slice());
+      } else if (act === 'clear-selection-alert') {
+        U.selection = []; U.candidates = []; U.chosenId = null;
+        U.preview = false; U.previewRev = null;
+        clearAlert(); renderBoard(); renderSelection(); renderCandidates();
+        $('solveStatus').textContent = '';
+      }
+    });
 
     // 棋盘事件委托：格边点击 / 录入放置点击
     $('boardWrap').addEventListener('click', function (e) {
@@ -857,6 +1000,29 @@
   }
 
   // ---------------------------------------------------------------- init
+  // 测试 / 双标签页演练钩子（生产代码不依赖；jsdom 双页测试与手工演示可调用）。
+  window.MosaicTray = {
+    syncState: function () { return syncState(); },
+    runRoute: runRoute,
+    doSolve: doSolve,
+    onConfirm: onConfirm,
+    resetDemo: resetDemo,
+    saveSetup: saveSetup,
+    getUI: function () {
+      return {
+        mode: U.mode,
+        rev: state ? state.rev : null,
+        selection: U.selection.map(function (r) { return { piece_id: r.piece_id, cell: r.cell.slice(), side: r.side }; }),
+        candidateCount: U.candidates.length,
+        chosenId: U.chosenId,
+        preview: U.preview,
+        previewRev: U.previewRev,
+        confirming: U.confirming,
+        solving: U.solving
+      };
+    }
+  };
+
   (async function init() {
     bindEvents();
     renderSetup();
@@ -871,5 +1037,6 @@
     renderAll();
     loadHealth();
     loadLogs();
+    initCrossTabSync();
   })();
 })();

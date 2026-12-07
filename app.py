@@ -24,9 +24,40 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB = os.path.join(BASE_DIR, "mosaic.db")
 PROJECT_ID = DEMO_PROJECT
 
+# SQLite 写锁竞争时的等待上限（毫秒）。配合 BEGIN IMMEDIATE 把并发确认串行化。
+DB_BUSY_TIMEOUT_MS = 10000
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def get_state_rev(conn: sqlite3.Connection, project_id: str = PROJECT_ID) -> int:
+    """盘面修订号：每次成功的确认 / 录入保存 / 重置后单调 +1。
+
+    与具体数据内容无关——即使重置后片号、摆位与之前完全相同，修订号也会前进，
+    前端据此把其他标签页的旧预览判为过期并退回。
+    """
+    row = conn.execute(
+        "SELECT rev FROM state_rev WHERE project_id=?", (project_id,)
+    ).fetchone()
+    return int(row["rev"]) if row is not None else 0
+
+
+def bump_state_rev(conn: sqlite3.Connection, project_id: str = PROJECT_ID) -> int:
+    row = conn.execute(
+        "SELECT rev FROM state_rev WHERE project_id=?", (project_id,)
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO state_rev(project_id, rev) VALUES(?, 1)", (project_id,)
+        )
+        return 1
+    new_rev = int(row["rev"]) + 1
+    conn.execute(
+        "UPDATE state_rev SET rev=? WHERE project_id=?", (new_rev, project_id)
+    )
+    return new_rev
 
 
 def create_app(db_path: str | None = None) -> Flask:
@@ -39,9 +70,10 @@ def create_app(db_path: str | None = None) -> Flask:
     # ------------------------------------------------------------------ DB
     def get_db() -> sqlite3.Connection:
         if "db" not in g:
-            conn = sqlite3.connect(app.config["DB_PATH"])
+            conn = sqlite3.connect(app.config["DB_PATH"], timeout=DB_BUSY_TIMEOUT_MS / 1000)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
             g.db = conn
         return g.db
 
@@ -111,6 +143,7 @@ def create_app(db_path: str | None = None) -> Flask:
             })
 
         state = {"tray": tray, "pieces": pieces, "seams": seams}
+        state["rev"] = get_state_rev(conn)
         state["groups"] = core.build_groups(pieces, seams)
         state["edges"] = build_edge_catalog(state)
         return state
@@ -177,39 +210,52 @@ def create_app(db_path: str | None = None) -> Flask:
 
         conn = get_db()
         try:
-            with conn:
+            # 与确认/重置共用同一把 SQLite 写锁，避免与并发确认交叉写入。
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO meta(project_id, rows, cols, updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(project_id) DO UPDATE SET rows=excluded.rows, "
+                "cols=excluded.cols, updated_at=excluded.updated_at",
+                (PROJECT_ID, normalized["tray"]["rows"], normalized["tray"]["cols"], now_iso()),
+            )
+            conn.execute("DELETE FROM pieces WHERE project_id=?", (PROJECT_ID,))
+            conn.execute("DELETE FROM seams WHERE project_id=?", (PROJECT_ID,))
+            for p in normalized["pieces"]:
                 conn.execute(
-                    "INSERT INTO meta(project_id, rows, cols, updated_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(project_id) DO UPDATE SET rows=excluded.rows, "
-                    "cols=excluded.cols, updated_at=excluded.updated_at",
-                    (PROJECT_ID, normalized["tray"]["rows"], normalized["tray"]["cols"], now_iso()),
+                    "INSERT INTO pieces(project_id,id,name,color,shape,rot,px,py,fixed,sort_order) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (PROJECT_ID, p["id"], p["name"], p["color"],
+                     json.dumps(p["shape"], ensure_ascii=False), p["rot"],
+                     p["px"], p["py"], 1 if p["fixed"] else 0, p["sort_order"]),
                 )
-                conn.execute("DELETE FROM pieces WHERE project_id=?", (PROJECT_ID,))
-                conn.execute("DELETE FROM seams WHERE project_id=?", (PROJECT_ID,))
-                for p in normalized["pieces"]:
-                    conn.execute(
-                        "INSERT INTO pieces(project_id,id,name,color,shape,rot,px,py,fixed,sort_order) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (PROJECT_ID, p["id"], p["name"], p["color"],
-                         json.dumps(p["shape"], ensure_ascii=False), p["rot"],
-                         p["px"], p["py"], 1 if p["fixed"] else 0, p["sort_order"]),
-                    )
-                write_log(conn, "setup_save", True,
-                          f"保存录入：{normalized['tray']['rows']}×{normalized['tray']['cols']} 托盘，"
-                          f"{len(normalized['pieces'])} 块残片（接缝已清空）")
-        except sqlite3.Error as exc:  # pragma: no cover - 防御
-            return jsonify({"ok": False, "error": f"数据库写入失败：{exc}"}), 500
-        return jsonify({"ok": True, "state": load_state(),
+            new_rev = bump_state_rev(conn)
+            write_log(conn, "setup_save", True,
+                      f"保存录入：{normalized['tray']['rows']}×{normalized['tray']['cols']} 托盘，"
+                      f"{len(normalized['pieces'])} 块残片（接缝已清空）")
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            return jsonify({"ok": False, "error": f"数据库写入失败，已回滚：{exc}"}), 500
+        return jsonify({"ok": True, "state": load_state(), "rev": new_rev,
                         "message": "录入已保存到 SQLite（旧接缝已清空）"})
 
     # ------------------------------------------------------------- 重置演示
     @app.post("/api/reset")
     def api_reset():
         conn = get_db()
-        with conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             seed_demo(conn)
+            # 重置同样推进修订号：即便恢复出的片号/摆位与重置前一模一样，
+            # 其他标签页里的旧预览也必须凭 rev 变化退回。
+            new_rev = bump_state_rev(conn)
             write_log(conn, "reset", True, "已重置为内置演示数据")
-        return jsonify({"ok": True, "state": load_state(), "message": "已载入演示数据"})
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            return jsonify({"ok": False, "error": f"重置失败，已回滚：{exc}"}), 500
+        return jsonify({"ok": True, "state": load_state(), "rev": new_rev,
+                        "message": "已载入演示数据"})
 
     # ---------------------------------------------------------------- 求解
     @app.post("/api/solve")
@@ -221,10 +267,12 @@ def create_app(db_path: str | None = None) -> Flask:
         try:
             result = core.solve_join(state, body["edges"])
         except core.ConflictError as exc:
-            return jsonify({"ok": False, "error": str(exc), "conflicts": exc.conflicts}), 409
+            return jsonify({"ok": False, "error": str(exc), "conflicts": exc.conflicts,
+                            "rev": state.get("rev", 0)}), 409
         except core.MosaicError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
-        return jsonify({"ok": True, **result})
+        # 预览基准版本：前端确认时回传 base_rev，用于识别“预览后盘面是否被他页更新”。
+        return jsonify({"ok": True, "rev": state.get("rev", 0), **result})
 
     # ------------------------------------------------------------- 确认写入
     @app.post("/api/confirm")
@@ -238,58 +286,110 @@ def create_app(db_path: str | None = None) -> Flask:
             return jsonify({"ok": False,
                             "error": "确认请求需要 edges（两条边）与 moves（两组变换）"}), 400
 
-        state = load_state()  # 始终按数据库中的最新摆位/接缝/固定状态核对
+        base_rev = body.get("base_rev")
+        if base_rev is not None:
+            try:
+                base_rev = int(base_rev)
+                if base_rev < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return jsonify({"ok": False,
+                                "error": "base_rev 必须是非负整数（预览所基于的盘面版本）"}), 400
+        for mv in moves:
+            if not isinstance(mv, dict):
+                return jsonify({"ok": False, "error": "moves 中每条记录必须是对象"}), 400
+            try:
+                int(mv.get("k", 0))
+                int(mv.get("tx", 0))
+                int(mv.get("ty", 0))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False,
+                                "error": "移动记录的 k/tx/ty 必须是整数"}), 400
+
+        conn = get_db()
+        try:
+            # 关键修复：先取 SQLite 写锁（BEGIN IMMEDIATE），再在同一事务内读取
+            # “实际写入前的最新盘面”并重新核对。两个标签页的确认在此串行：
+            # 先到者提交后，后到者读到的必然是已包含先到摆位/接缝的盘面，
+            # 于是重复接缝、格边被占、落位重叠都会在写入前被 check_plan 拦截。
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            return jsonify({"ok": False,
+                            "error": f"数据库正被其他写入占用，请稍后重试（{exc}）"}), 503
+
+        state = load_state()  # 同一事务内的最新已提交盘面
+        current_rev = get_state_rev(conn)
         conflicts = core.check_plan(state, refs, moves)
         if conflicts:
-            conn = get_db()
-            with conn:
-                write_log(conn, "confirm", False,
-                          "确认被拒绝：" + "；".join(conflicts)[:500],
-                          {"edges": refs, "moves": moves, "conflicts": conflicts})
+            conn.rollback()  # 核对失败：本请求不写任何数据
+            # 冲突审计日志单独事务落库；日志失败不影响“现状保留 + 409”的主结果
+            try:
+                with conn:
+                    write_log(conn, "confirm", False,
+                              "确认被拒绝：" + "；".join(conflicts)[:500],
+                              {"edges": refs, "moves": moves, "conflicts": conflicts,
+                               "base_rev": base_rev, "rev": current_rev})
+            except sqlite3.Error:
+                pass
+            fresh = load_state()
             return jsonify({"ok": False, "error": "预览核对未通过，已保留当前状态",
-                            "conflicts": conflicts, "state": load_state()}), 409
+                            "conflicts": conflicts, "state": fresh,
+                            "rev": fresh.get("rev"), "base_rev": base_rev,
+                            "board_changed": base_rev is not None
+                            and base_rev != fresh.get("rev")}), 409
 
-        # 核对通过：在一个事务里更新摆位 + 写入新接缝
+        # 预览之后盘面被他页更新过、但本方案对最新盘面仍合法（例如他页先接了别处）：
+        # 不做版本硬拒绝，照原样写入，仅在响应里标记 board_changed 供前端提示。
+        board_changed = base_rev is not None and base_rev != current_rev
+
+        # 核对通过：在同一个事务里更新摆位 + 写入新接缝 + 推进修订号
         norm_refs = [core.normalize_edge_ref(r) for r in refs]
         seam_geom = core.build_seam_record(
             {**state, "pieces": _pieces_with_moves(state, moves)}, norm_refs
         )
-        conn = get_db()
+        seam_id: int | None = None
         try:
-            with conn:
-                # 更新被移动残片的最新摆位（按组变换复合到当前摆位）
-                pieces_by_id = {str(p["id"]): p for p in state["pieces"]}
-                for mv in moves:
-                    k, tx, ty = int(mv["k"]), int(mv["tx"]), int(mv["ty"])
-                    for pid in mv.get("piece_ids", []):
-                        pid = str(pid)
-                        if pid not in pieces_by_id:
-                            continue
-                        np_ = core.compose_placement(pieces_by_id[pid], k, tx, ty)
-                        conn.execute(
-                            "UPDATE pieces SET rot=?, px=?, py=? WHERE project_id=? AND id=?",
-                            (np_["rot"], np_["px"], np_["py"], PROJECT_ID, pid),
-                        )
-                cur = conn.execute(
-                    "INSERT INTO seams(project_id, edge_a, edge_b, segment, created_at, note) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (PROJECT_ID,
-                     json.dumps(norm_refs[0], ensure_ascii=False),
-                     json.dumps(norm_refs[1], ensure_ascii=False),
-                     json.dumps(seam_geom["segment"]), now_iso(),
-                     "试接确认写入"),
-                )
-                seam_id = int(cur.lastrowid)
-                write_log(conn, "confirm", True,
-                          f"写入新接缝 #{seam_id}：{core.edge_ref_key(norm_refs[0])} ↔ "
-                          f"{core.edge_ref_key(norm_refs[1])}")
+            # 更新被移动残片的最新摆位（按组变换复合到“写入前盘面”的当前摆位）
+            pieces_by_id = {str(p["id"]): p for p in state["pieces"]}
+            for mv in moves:
+                k, tx, ty = int(mv["k"]), int(mv["tx"]), int(mv["ty"])
+                for pid in mv.get("piece_ids", []):
+                    pid = str(pid)
+                    if pid not in pieces_by_id:
+                        continue
+                    np_ = core.compose_placement(pieces_by_id[pid], k, tx, ty)
+                    conn.execute(
+                        "UPDATE pieces SET rot=?, px=?, py=? WHERE project_id=? AND id=?",
+                        (np_["rot"], np_["px"], np_["py"], PROJECT_ID, pid),
+                    )
+            cur = conn.execute(
+                "INSERT INTO seams(project_id, edge_a, edge_b, segment, created_at, note) "
+                "VALUES (?,?,?,?,?,?)",
+                (PROJECT_ID,
+                 json.dumps(norm_refs[0], ensure_ascii=False),
+                 json.dumps(norm_refs[1], ensure_ascii=False),
+                 json.dumps(seam_geom["segment"]), now_iso(),
+                 "试接确认写入"),
+            )
+            seam_id = int(cur.lastrowid)
+            new_rev = bump_state_rev(conn)
+            write_log(conn, "confirm", True,
+                      f"写入新接缝 #{seam_id}：{core.edge_ref_key(norm_refs[0])} ↔ "
+                      f"{core.edge_ref_key(norm_refs[1])}",
+                      {"base_rev": base_rev, "rev": new_rev,
+                       "board_changed": board_changed})
+            conn.commit()
         except sqlite3.Error as exc:
+            conn.rollback()
             return jsonify({"ok": False, "error": f"数据库写入失败，已回滚：{exc}"}), 500
 
         fresh = load_state()
         new_seam = next((s for s in fresh["seams"] if s["id"] == seam_id), None)
-        return jsonify({"ok": True, "message": "摆位与新接缝已写入 SQLite",
-                        "state": fresh, "seam": new_seam})
+        return jsonify({"ok": True,
+                        "message": "摆位与新接缝已在同一事务写入 SQLite",
+                        "state": fresh, "seam": new_seam,
+                        "rev": fresh.get("rev"), "base_rev": base_rev,
+                        "board_changed": board_changed})
 
     # ------------------------------------------------------------- 错误处理
     @app.errorhandler(404)
@@ -360,6 +460,11 @@ CREATE TABLE IF NOT EXISTS log (
     payload TEXT,
     created_at TEXT NOT NULL
 );
+-- 盘面修订号（乐观并发/跨标签页预览失效用）：任何成功写操作都单调 +1。
+CREATE TABLE IF NOT EXISTS state_rev (
+    project_id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -373,6 +478,8 @@ def init_db(db_path: str) -> None:
         ).fetchone()[0]
         if count == 0:
             seed_demo(conn)
+            # 新库的种子盘面记为 r1；之后每次写入继续递增。
+            bump_state_rev(conn)
             conn.commit()
     finally:
         conn.close()

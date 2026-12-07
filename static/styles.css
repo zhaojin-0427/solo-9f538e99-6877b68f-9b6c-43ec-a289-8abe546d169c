@@ -141,6 +141,8 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; 
 .alert.success { background: var(--ok-bg); border-color: #bbf7d0; color: var(--ok); }
 .alert.warn { background: var(--warn-bg); border-color: #fde68a; color: #92400e; }
 .alert ul { margin: 6px 0 0; padding-left: 18px; }
+.alert-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+.alert-actions .btn { padding: 6px 12px; font-size: 12px; }
 .toast {
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(20px);
   background: #0f172a; color: #fff; padding: 11px 18px; border-radius: 12px; font-size: 13px;
