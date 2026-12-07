@@ -1,0 +1,13 @@
+.git
+.gitignore
+*.db
+*.db-journal
+*.sqlite3
+__pycache__/
+*.pyc
+.venv/
+venv/
+node_modules/
+.pytest_cache/
+tests/__pycache__/
+/tmp

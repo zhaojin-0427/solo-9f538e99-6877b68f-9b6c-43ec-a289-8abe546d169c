@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231d4ed8'/%3E%3Crect x='2' y='2' width='5' height='5' rx='1' fill='%230d9488'/%3E%3Crect x='9' y='2' width='5' height='5' rx='1' fill='%23ea580c'/%3E%3Crect x='2' y='9' width='5' height='5' rx='1' fill='%237c3aed'/%3E%3Crect x='9' y='9' width='5' height='5' rx='1' fill='%2316a34a'/%3E%3C/svg%3E">
+  <title>旧马赛克修复 · 托盘试接台（Flask + SQLite）</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">▦</div>
+      <div>
+        <h1>旧马赛克修复 · 托盘试接台</h1>
+        <p>录入 ≤12×12 托盘与 ≤12 块残片 · 点选两条格边求对合摆法 · 整组刚性移动 · 确认核对后写入 SQLite</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="dbStatus" class="db-status">数据库连接中…</span>
+      <button id="btnReset" class="btn btn-ghost" type="button">↺ 重置演示数据</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左：托盘棋盘 -->
+    <section class="card board-card" aria-label="托盘视图">
+      <div class="card-head">
+        <h2>托盘摆法 <span id="boardModeTag" class="tag tag-trial">现状</span></h2>
+        <div class="row">
+          <button id="btnBackCurrent" class="btn btn-sm btn-ghost" type="button" hidden>← 返回现状视图</button>
+          <button id="btnClearSel" class="btn btn-sm btn-ghost" type="button">清除选边</button>
+        </div>
+      </div>
+
+      <div id="alertBox"></div>
+
+      <div id="boardWrap" class="board-wrap"></div>
+
+      <div class="legend">
+        <span class="legend-item"><span class="legend-swatch" style="background:#0e7490"></span>可接格边（未入接缝）</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#ea580c"></span>已选边</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#7c3aed"></span>已有接缝</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#16a34a"></span>预览新接缝</span>
+        <span class="legend-item"><span class="legend-swatch cell" style="background:#f59e0b"></span>要挪的片</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#b45309;border-radius:4px;width:14px;height:14px"></span>固定片</span>
+      </div>
+
+      <div id="selectionBar" class="selection-bar"></div>
+
+      <div class="board-footer-actions">
+        <button id="btnConfirm" class="btn btn-success" type="button" disabled>✓ 确认此摆法 · 按最新状态核对并写入 SQLite</button>
+        <span id="solveStatus" class="solve-status"></span>
+      </div>
+    </section>
+
+    <!-- 右：操作面板 -->
+    <aside class="side">
+      <section class="card" id="setupCard" aria-label="录入面板">
+        <div class="card-head">
+          <h2>① 录入托盘与残片</h2>
+          <span id="setupModeTag" class="tag" hidden>录入编辑中</span>
+        </div>
+        <div id="setupPanel"></div>
+      </section>
+
+      <section class="card" aria-label="选边与演示路线">
+        <div class="card-head"><h2>② 点选两条可接格边</h2></div>
+        <p class="hint">在左侧托盘上依次点击两条青色高亮格边。求解器会枚举两组的平移 / 90° 倍数转动，
+          找出线段重合、外法向相反（朝向相反）且不重叠、不出界的摆法；含固定片的组保持不动，未参与的组不挪。</p>
+        <div class="route-btns">
+          <button id="routeFixed" class="btn btn-ghost route-btn" type="button">
+            演示路线 A：与「固定芯块」对合
+            <small>自动选 wing-b 右边 + fixed-core 左边；预期只移动左翅组 2 片</small>
+          </button>
+          <button id="routeCenter" class="btn btn-ghost route-btn" type="button">
+            演示路线 B：两组移到托盘中部合拢
+            <small>自动选 wing-a 上边 + top-c 下边；可对比“只挪一组”与“居中留白”方案</small>
+          </button>
+        </div>
+      </section>
+
+      <section class="card" aria-label="候选摆法">
+        <div class="card-head"><h2>③ 选择摆法并确认</h2><span id="candCount" class="tag"></span></div>
+        <div id="candidateList"></div>
+      </section>
+
+      <section class="card" aria-label="接缝与状态">
+        <div class="card-head"><h2>当前分组与接缝（SQLite 现状）</h2>
+          <button id="btnRefreshLogs" class="btn btn-sm btn-ghost" type="button">刷新记录</button>
+        </div>
+        <h3>已接组（整组刚性）</h3>
+        <div id="groupList" class="group-list"></div>
+        <h3>接缝</h3>
+        <div id="seamList" class="seam-list"></div>
+        <h3>操作记录</h3>
+        <div id="logList" class="log-list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="page-foot">
+    后端 Flask + SQLite（<code>app.py</code> / <code>mosaic_core.py</code>），前端原生 SVG + JS（<code>static/</code>）。
+    接口：<code>GET /api/state</code> · <code>PUT /api/setup</code> · <code>POST /api/solve</code> ·
+    <code>POST /api/confirm</code> · <code>POST /api/reset</code>。Docker：<code>docker compose up --build</code>。
+  </footer>
+
+  <div id="toast" class="toast" role="status"></div>
+
+  <script src="/static/mosaic-core.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
